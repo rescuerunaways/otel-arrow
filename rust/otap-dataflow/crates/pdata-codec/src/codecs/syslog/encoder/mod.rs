@@ -302,10 +302,9 @@ impl SyslogEncoder {
                 "syslog batches must contain 1..={MAX_BATCH_ITEMS} logs"
             )));
         }
-        records
-            .decode_transport_optimized_ids()
+        let decoded = otel_arrow_dfe_pdata::DecodedOtapArrowRecords::try_from(records)
             .map_err(error_source)?;
-        let view = OtapLogsView::try_from(&*records).map_err(error_source)?;
+        let view = OtapLogsView::try_from(&decoded).map_err(error_source)?;
         append_batch(&mut self.buffer, MAGIC)?;
         append_batch(&mut self.buffer, &(count as u32).to_be_bytes())?;
         let mut encoded_size = BATCH_HEADER_LEN;

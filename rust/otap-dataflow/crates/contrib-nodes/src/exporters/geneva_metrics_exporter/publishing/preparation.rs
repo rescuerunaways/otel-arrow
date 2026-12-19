@@ -42,9 +42,7 @@ fn prepare_publication_at(
     }
     let payload = data.payload_ref();
     let mapped = if let Some(records) = payload.otap_ref() {
-        let mut records = records.clone();
-        records
-            .decode_transport_optimized_ids()
+        let records = otel_arrow_dfe_pdata::DecodedOtapArrowRecords::try_from(records)
             .map_err(PrepareError::Decode)?;
         let metrics = OtapMetricsView::try_from(&records).map_err(PrepareError::Decode)?;
         otlp_to_geneva::map_metrics(&metrics, config, receive_time)?
