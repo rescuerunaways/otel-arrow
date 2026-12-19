@@ -132,8 +132,11 @@ fn bench_otap_logs_view(c: &mut Criterion) {
             &input,
             |b, input| {
                 b.iter(|| {
-                    let view =
-                        OtapLogsView::try_from(input).expect("Failed to create OtapLogsView");
+                    let view_records =
+                        otel_arrow_dfe_pdata::DecodedOtapArrowRecords::try_from(input)
+                            .expect("decode OTAP IDs");
+                    let view = OtapLogsView::try_from(&view_records)
+                        .expect("Failed to create OtapLogsView");
                     let mut count = 0;
                     for resource in view.resources() {
                         for scope in resource.scopes() {

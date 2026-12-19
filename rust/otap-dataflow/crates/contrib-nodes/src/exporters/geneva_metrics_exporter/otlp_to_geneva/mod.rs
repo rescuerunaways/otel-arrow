@@ -1052,7 +1052,9 @@ mod tests {
                 "{field} fixture must be dictionary encoded"
             );
         }
-        let view = OtapMetricsView::try_from(&records).expect("valid OTAP metrics");
+        let view_records = otel_arrow_dfe_pdata::DecodedOtapArrowRecords::try_from(&records)
+            .expect("decode OTAP IDs");
+        let view = OtapMetricsView::try_from(&view_records).expect("valid OTAP metrics");
         let mapped = map_metrics(&view, &config(), TEST_TIME_NANOS).expect("mapping should fit");
         assert_eq!(mapped.rejected_data_points, 0);
         assert_eq!(mapped.packet.metrics.len(), 256);
@@ -2045,7 +2047,10 @@ mod tests {
         let owned = map_metrics(&metrics, &config(), TEST_TIME_NANOS)
             .expect("owned OTLP metrics should map");
         let records = otlp_to_otap(&OtlpProtoMessage::Metrics(metrics));
-        let view = OtapMetricsView::try_from(&records).expect("OTAP metrics view should build");
+        let view_records = otel_arrow_dfe_pdata::DecodedOtapArrowRecords::try_from(&records)
+            .expect("decode OTAP IDs");
+        let view =
+            OtapMetricsView::try_from(&view_records).expect("OTAP metrics view should build");
         let otap =
             map_metrics(&view, &config(), TEST_TIME_NANOS).expect("OTAP metrics view should map");
 

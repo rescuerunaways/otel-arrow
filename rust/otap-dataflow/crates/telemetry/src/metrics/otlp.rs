@@ -3251,7 +3251,9 @@ mod tests {
             .expect("OTAP exporter can convert bridge output to Arrow records");
         assert!(matches!(records, OtapArrowRecords::Metrics(_)));
 
-        let view = OtapMetricsView::try_from(&records).expect("valid OTAP metrics view");
+        let view_records = otel_arrow_dfe_pdata::DecodedOtapArrowRecords::try_from(&records)
+            .expect("decode OTAP IDs");
+        let view = OtapMetricsView::try_from(&view_records).expect("valid OTAP metrics view");
         let mut resources = view.resources();
         let resource_metrics = resources.next().expect("one resource metrics group");
         assert!(resources.next().is_none());

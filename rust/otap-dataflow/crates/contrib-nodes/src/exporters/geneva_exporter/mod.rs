@@ -1538,13 +1538,16 @@ impl GenevaExporter {
                     GenevaExportError::failed(error.to_string())
                 })?;
             match otap_records {
-                mut otap_records @ OtapArrowRecords::Logs(_) => {
+                otap_records @ OtapArrowRecords::Logs(_) => {
                     otel_info!(
                         "geneva_exporter.upload",
                         message = "Uploading log batches to Geneva using OTAP record views"
                     );
 
-                    otap_records.decode_transport_optimized_ids().map_err(|e| {
+                    let otap_records = otel_arrow_dfe_pdata::DecodedOtapArrowRecords::try_from(
+                        std::borrow::Cow::Owned(otap_records),
+                    )
+                    .map_err(|e| {
                         self.metrics.record_failure(
                             SignalType::Logs,
                             GenevaExporterErrorType::TransportDecoding,
@@ -2335,7 +2338,9 @@ mod tests {
         records
             .set(ArrowPayloadType::Logs, create_test_logs_batch())
             .expect("logs batch");
-        let view = OtapLogsView::try_from(&records).expect("logs view");
+        let view_records = otel_arrow_dfe_pdata::DecodedOtapArrowRecords::try_from(&records)
+            .expect("decode OTAP IDs");
+        let view = OtapLogsView::try_from(&view_records).expect("logs view");
         let batches = client
             .encode_and_compress_logs(&view)
             .expect("encoded logs");
@@ -2725,11 +2730,11 @@ mod tests {
             .set(ArrowPayloadType::Logs, logs_batch)
             .expect("set logs batch");
 
-        // This is what the Geneva exporter does internally after transport decode.
-        otap_records
-            .decode_transport_optimized_ids()
-            .expect("decode transport IDs");
-        let logs_view = OtapLogsView::try_from(&otap_records)
+        let view_records = otel_arrow_dfe_pdata::DecodedOtapArrowRecords::try_from(
+            std::borrow::Cow::Owned(otap_records),
+        )
+        .expect("decode OTAP IDs");
+        let logs_view = OtapLogsView::try_from(&view_records)
             .expect("Geneva exporter should create view from OTAP records");
 
         // Verify the view can be used (basic sanity check)
@@ -3134,7 +3139,9 @@ mod tests {
         records
             .set(ArrowPayloadType::Logs, create_test_logs_batch())
             .expect("logs batch");
-        let view = OtapLogsView::try_from(&records).expect("logs view");
+        let view_records = otel_arrow_dfe_pdata::DecodedOtapArrowRecords::try_from(&records)
+            .expect("decode OTAP IDs");
+        let view = OtapLogsView::try_from(&view_records).expect("logs view");
         let batches = client
             .encode_and_compress_logs(&view)
             .expect("encoded logs");

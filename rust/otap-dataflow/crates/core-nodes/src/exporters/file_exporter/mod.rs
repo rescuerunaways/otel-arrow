@@ -405,23 +405,28 @@ fn encode_payload(
                 encode_traces(&view, frame, max_frame_bytes)?;
             }
         },
-        PdataView::Native(records) => match records.signal_type() {
-            SignalType::Logs => {
-                let view = OtapLogsView::try_from(records.as_ref())
-                    .map_err(|error| EncodeFailure::View(error.to_string()))?;
-                encode_logs(&view, frame, max_frame_bytes)?;
+        PdataView::Native(records) => {
+            let signal = records.signal_type();
+            let decoded = otel_arrow_dfe_pdata::DecodedOtapArrowRecords::try_from(records)
+                .map_err(|error| EncodeFailure::View(error.to_string()))?;
+            match signal {
+                SignalType::Logs => {
+                    let view = OtapLogsView::try_from(&decoded)
+                        .map_err(|error| EncodeFailure::View(error.to_string()))?;
+                    encode_logs(&view, frame, max_frame_bytes)?;
+                }
+                SignalType::Metrics => {
+                    let view = OtapMetricsView::try_from(&decoded)
+                        .map_err(|error| EncodeFailure::View(error.to_string()))?;
+                    encode_metrics(&view, frame, max_frame_bytes)?;
+                }
+                SignalType::Traces => {
+                    let view = OtapTracesView::try_from(&decoded)
+                        .map_err(|error| EncodeFailure::View(error.to_string()))?;
+                    encode_traces(&view, frame, max_frame_bytes)?;
+                }
             }
-            SignalType::Metrics => {
-                let view = OtapMetricsView::try_from(records.as_ref())
-                    .map_err(|error| EncodeFailure::View(error.to_string()))?;
-                encode_metrics(&view, frame, max_frame_bytes)?;
-            }
-            SignalType::Traces => {
-                let view = OtapTracesView::try_from(records.as_ref())
-                    .map_err(|error| EncodeFailure::View(error.to_string()))?;
-                encode_traces(&view, frame, max_frame_bytes)?;
-            }
-        },
+        }
     }
     Ok(())
 }
