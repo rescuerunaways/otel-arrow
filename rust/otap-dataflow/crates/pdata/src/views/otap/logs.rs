@@ -6,13 +6,16 @@
 //! This module provides a direct view over OTAP Arrow columnar data without any conversion
 //! to OTLP bytes or Prost messages, enabling true zero-copy iteration.
 
+mod attribute_index;
+
 use std::collections::BTreeMap;
 
-use arrow::array::{Array, RecordBatch, UInt16Array};
+use arrow::array::{Array, RecordBatch};
 
 #[cfg(test)]
 use arrow::array::{TimestampNanosecondArray, UInt32Array};
 
+use self::attribute_index::LogAttributeIndex;
 use crate::DecodedOtapArrowRecords;
 use crate::arrays::NullableArrayAccessor;
 use crate::error::Error;
@@ -59,33 +62,11 @@ pub struct OtapLogsView<'a> {
     // Resource ID -> List of (Scope ID, RowGroup)
     scope_groups_map: BTreeMap<u16, Vec<(u16, RowGroup)>>,
 
-    // Pre-computed attribute matching indices.
-    //
-    // Memory allocation: Stores IDs and row indices only, not actual data.
-    // Example: 1000 logs with 4 log attributes each allocates ~50 KB for these
-    // index structures (resource/scope attributes add negligibly since there are
-    // typically only 1-10 resources/scopes). The actual attribute strings (~200 KB)
-    // remain in the Arrow RecordBatch (zero-copy).
-    //
-    // TODO: Consider HashMap instead of BTreeMap for log_attrs_map when log count
-    // is large (>1000).
-    //
-    // Current choice (BTreeMap): Optimizes for memory efficiency over lookup speed.
-    // HashMap requires extra capacity beyond the actual entry count to maintain low
-    // collision rates, which adds overhead when multiplied across many batches in a
-    // high-performance pipeline. BTreeMap stores data more compactly. For resource/
-    // scope maps (1-10 entries), this is clearly better. For log_attrs_map, we trade
-    // O(log n) lookups for lower memory, where O(log n) on u16 keys is still fast.
-    //
-    // Future consideration: If profiling shows (1) batches consistently have 1000+
-    // logs, AND (2) attribute lookup is a bottleneck, then HashMap's O(1) might
-    // justify the memory cost. Requires measuring typical log count and attributes-
-    // per-log in production workloads.
-    //
-    // Parent ID -> List of attribute row indices (for O(log n) attribute lookup)
+    // Resource and scope maps are typically small. Log attributes can span
+    // thousands of parents; keep their row indices in flat storage when dense.
     resource_attrs_map: BTreeMap<u16, Vec<usize>>,
     scope_attrs_map: BTreeMap<u16, Vec<usize>>,
-    log_attrs_map: BTreeMap<u16, Vec<usize>>,
+    log_attrs_map: LogAttributeIndex,
 }
 
 impl<'a> OtapLogsView<'a> {
@@ -114,24 +95,12 @@ impl<'a> OtapLogsView<'a> {
             }
         }
 
-        // 4. Pre-compute attribute mappings
-        let resource_attrs_map = if let Some(batch) = resource_attrs {
-            build_attribute_index(batch)
-        } else {
-            BTreeMap::new()
-        };
-
-        let scope_attrs_map = if let Some(batch) = scope_attrs {
-            build_attribute_index(batch)
-        } else {
-            BTreeMap::new()
-        };
-
-        let log_attrs_map = if let Some(batch) = log_attrs {
-            build_attribute_index(batch)
-        } else {
-            BTreeMap::new()
-        };
+        // 3. Pre-compute attribute mappings.
+        let resource_attrs_map = resource_attrs
+            .map(build_attribute_index)
+            .unwrap_or_default();
+        let scope_attrs_map = scope_attrs.map(build_attribute_index).unwrap_or_default();
+        let log_attrs_map = LogAttributeIndex::new(log_attrs);
 
         Ok(Self {
             columns,
@@ -464,11 +433,10 @@ impl<'a> LogRecordView for OtapLogRecordView<'a> {
     fn attributes(&self) -> Self::AttributeIter<'_> {
         let log_id = self
             .columns()
-            .and_then(|columns| get_log_id(columns.id, self.row_idx));
+            .and_then(|columns| columns.id.value_at(self.row_idx));
         let matching_rows = log_id
-            .and_then(|id| self.view.log_attrs_map.get(&id))
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
+            .map(|id| self.view.log_attrs_map.rows(id))
+            .unwrap_or_default();
 
         OtapAttributeIter {
             attrs: self.view.log_attrs.as_ref(),
@@ -738,16 +706,6 @@ fn get_body_from_struct<'a>(
     }
 }
 
-/// Helper to get log ID from logs batch for attribute matching
-fn get_log_id(id_array: Option<&UInt16Array>, row_idx: usize) -> Option<u16> {
-    let array = id_array?;
-    if array.is_valid(row_idx) {
-        Some(array.value(row_idx))
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,6 +730,45 @@ mod tests {
     use otel_arrow_dfe_pdata_views::views::common::{AnyValueView, AttributeView, ValueType};
     use prost::Message;
     use std::sync::Arc;
+
+    /// Scenario: Two logs have interleaved attribute rows and a third has no ID.
+    /// Guarantees: Each log sees its own values in physical row order; a missing ID cannot alias zero.
+    #[test]
+    fn fragmented_log_attributes_keep_order_and_values() {
+        let log = |n| {
+            LogRecord::build()
+                .attributes(vec![
+                    KeyValue::new("first", AnyValue::new_int(n)),
+                    KeyValue::new("second", AnyValue::new_int(n + 1)),
+                ])
+                .finish()
+        };
+        let mut records = to_otap_logs(vec![log(10), LogRecord::default(), log(20)]);
+        let payload = ArrowPayloadType::LogAttrs;
+        let order = UInt32Array::from(vec![3, 1, 2, 0]);
+        let attrs =
+            arrow::compute::take_record_batch(records.get(payload).unwrap(), &order).unwrap();
+        records.set(payload, attrs).unwrap();
+
+        let decoded = DecodedOtapArrowRecords::try_from(&records).unwrap();
+        let view = OtapLogsView::try_from(&decoded).unwrap();
+        let resource = view.resources().next().unwrap();
+        let scope = resource.scopes().next().unwrap();
+        let mut logs = scope.log_records();
+        for expected in [Some(10), None, Some(20)] {
+            let log = logs.next().unwrap();
+            let mut attrs = log.attributes();
+            if let Some(n) = expected {
+                for (key, value) in [(b"second".as_slice(), n + 1), (b"first".as_slice(), n)] {
+                    let attr = attrs.next().unwrap();
+                    assert_eq!(attr.key(), key);
+                    assert_eq!(attr.value().unwrap().as_int64(), Some(value));
+                }
+            }
+            assert!(attrs.next().is_none());
+        }
+        assert!(logs.next().is_none());
+    }
 
     /// Helper to create a logs batch with optional ID column
     fn create_test_logs_batch_impl(include_id: bool) -> RecordBatch {
