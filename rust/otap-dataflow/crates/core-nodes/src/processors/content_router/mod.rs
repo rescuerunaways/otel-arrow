@@ -91,13 +91,13 @@ use otel_arrow_dfe_engine::{
 };
 use otel_arrow_dfe_otap::OTAP_PROCESSOR_FACTORIES;
 use otel_arrow_dfe_otap::pdata::{OtapPdata, PdataEffectHandlerExtension};
+use otel_arrow_dfe_pdata::OtapArrowRecords;
 use otel_arrow_dfe_pdata::TryFromWithOptions;
 use otel_arrow_dfe_pdata::otlp::OtlpProtoBytes;
-use otel_arrow_dfe_pdata::views::otap::OtapLogsView;
+use otel_arrow_dfe_pdata::views::otap::OtapLogResources;
 use otel_arrow_dfe_pdata::views::otlp::bytes::logs::RawLogsData;
 use otel_arrow_dfe_pdata::views::otlp::bytes::metrics::RawMetricsData;
 use otel_arrow_dfe_pdata::views::otlp::bytes::traces::RawTraceData;
-use otel_arrow_dfe_pdata::{DecodedOtapArrowRecords, OtapArrowRecords};
 use otel_arrow_dfe_pdata_codec::{AcceptedEncodings, PdataEncoding, PdataView};
 use otel_arrow_dfe_pdata_views::views::common::{AnyValueView, AttributeView, ValueType};
 use otel_arrow_dfe_pdata_views::views::logs::{LogsDataView, ResourceLogsView};
@@ -499,32 +499,33 @@ impl ContentRouter {
 
     /// Resolves the route for logs data. Validates all resources agree.
     fn resolve_logs_route(&self, data: &impl LogsDataView) -> RouteResolution {
-        let mut acc: Option<RouteResolution> = None;
-        for resource_logs in data.resources() {
-            let res = match resource_logs.resource() {
-                Some(resource) => self.extract_route_from_resource(&resource),
-                None => RouteResolution::MissingKey,
-            };
-            acc = Some(Self::fold_resolution(acc, res));
-            if matches!(acc, Some(RouteResolution::MixedBatch)) {
-                return RouteResolution::MixedBatch;
+        Self::resolve_resource_routes(data.resources().map(|logs| match logs.resource() {
+            Some(resource) => self.extract_route_from_resource(&resource),
+            None => RouteResolution::MissingKey,
+        }))
+    }
+
+    fn resolve_resource_routes(routes: impl Iterator<Item = RouteResolution>) -> RouteResolution {
+        let mut acc = None;
+        for route in routes {
+            let next = Self::fold_resolution(acc, route);
+            if matches!(next, RouteResolution::MixedBatch) {
+                return next;
             }
+            acc = Some(next);
         }
         acc.unwrap_or(RouteResolution::MissingKey)
     }
 
-    /// Resolves the route for Arrow logs data using native OTAP view (no OTLP conversion).
-    fn resolve_arrow_logs_route(
-        &self,
-        arrow_records: Cow<'_, OtapArrowRecords>,
-    ) -> RouteResolution {
-        let Ok(decoded) = DecodedOtapArrowRecords::try_from(arrow_records) else {
+    fn resolve_arrow_logs_route(&self, records: &OtapArrowRecords) -> RouteResolution {
+        let Ok(resources) = OtapLogResources::try_from(records) else {
             return RouteResolution::ConversionError;
         };
-        match OtapLogsView::try_from(&decoded) {
-            Ok(view) => self.resolve_logs_route(&view),
-            Err(_) => RouteResolution::ConversionError,
-        }
+        Self::resolve_resource_routes(
+            resources
+                .resources()
+                .map(|r| self.extract_route_from_resource(&r)),
+        )
     }
 
     /// Resolves the route for metrics data. Validates all resources agree.
@@ -592,7 +593,7 @@ impl ContentRouter {
             },
             PdataView::Native(arrow_records) => {
                 match signal_type {
-                    SignalType::Logs => self.resolve_arrow_logs_route(arrow_records),
+                    SignalType::Logs => self.resolve_arrow_logs_route(&arrow_records),
                     // TODO: Use native metric and trace views to avoid the OTLP conversion.
                     _ => match OtlpProtoBytes::try_from_with_default(arrow_records.into_owned()) {
                         Ok(OtlpProtoBytes::ExportMetricsRequest(bytes)) => {
@@ -1422,6 +1423,50 @@ mod tests {
     // -------------------------------------------------------
     // Zero-copy route resolution tests
     // -------------------------------------------------------
+
+    /// Scenario: Only the last resource in a native batch routes to another port.
+    /// Guarantees: Routing considers every referenced resource before forwarding, even after transport encoding.
+    #[test]
+    fn native_log_routes_preserve_resource_destinations() {
+        use otel_arrow_dfe_pdata::encode::encode_logs_otap_batch;
+        let router = ContentRouter::new(make_config(
+            HashMap::from([
+                ("Canada".to_string(), "canada".to_string()),
+                ("France".to_string(), "france".to_string()),
+            ]),
+            None,
+        ));
+        let missing = create_logs_without_resource_attr();
+        let records = encode_logs_otap_batch(&RawLogsData::new(&missing)).unwrap();
+        assert!(matches!(
+            router.resolve_arrow_logs_route(&records),
+            RouteResolution::MissingKey
+        ));
+        for last in ["Canada", "France"] {
+            let bytes = create_multi_resource_logs(
+                ["Canada", "Canada", last]
+                    .into_iter()
+                    .map(|country| {
+                        vec![KeyValue::new(
+                            "service.namespace",
+                            AnyValue::new_string(country),
+                        )]
+                    })
+                    .collect(),
+            );
+            let plain = encode_logs_otap_batch(&RawLogsData::new(&bytes)).unwrap();
+            let mut encoded = plain.clone();
+            encoded.encode_transport_optimized().unwrap();
+            for records in [&plain, &encoded] {
+                let route = router.resolve_arrow_logs_route(records);
+                if last == "Canada" {
+                    assert!(matches!(route, RouteResolution::Matched(port) if port == "canada"));
+                } else {
+                    assert!(matches!(route, RouteResolution::MixedBatch));
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_resolve_logs_route_matched() {

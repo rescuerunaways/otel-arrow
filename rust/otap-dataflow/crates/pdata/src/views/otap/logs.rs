@@ -16,8 +16,8 @@ use arrow::array::{TimestampNanosecondArray, UInt32Array};
 use crate::DecodedOtapArrowRecords;
 use crate::arrays::NullableArrayAccessor;
 use crate::error::Error;
-#[cfg(test)]
-use crate::otap::OtapArrowRecords;
+use crate::otap::transform::materialize_parent_id_for_attributes;
+use crate::otap::transform::transport_optimize::{RESOURCE_ID_COL_PATH, is_column_encoded};
 use crate::otlp::attributes::{Attribute16Arrays, AttributeValueType};
 use crate::otlp::common::{ResourceArrays, ScopeArrays};
 use crate::otlp::logs::{LogBodyArrays, LogsArrays};
@@ -27,6 +27,8 @@ use crate::views::otap::common::{
     OtapAnyValueView, OtapAttributeIter, OtapAttributeView, RowGroup, RowGroupIter,
     build_attribute_index, group_by_resource_id, group_by_scope_id,
 };
+use crate::{OtapArrowRecords, OtapPayloadHelpers};
+use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_pdata_views::views::common::{InstrumentationScopeView, Str};
 use otel_arrow_dfe_pdata_views::views::logs::{
     LogRecordView, LogsDataView, ResourceLogsView, ScopeLogsView,
@@ -244,8 +246,13 @@ impl<'a> ResourceLogsView for OtapResourceLogsView<'a> {
     fn resource(&self) -> Option<Self::Resource<'_>> {
         let first_row_index = self.row_indices.iter().next()?;
         Some(OtapResourceView {
-            view: self.view,
-            resource_id: self.resource_id,
+            attrs: self.view.resource_attrs.as_ref(),
+            matching_rows: self
+                .view
+                .resource_attrs_map
+                .get(&self.resource_id)
+                .map_or(&[], Vec::as_slice),
+            columns: self.view.resource_columns.as_ref(),
             first_row_index,
         })
     }
@@ -537,10 +544,94 @@ impl<'a> OtapLogRecordView<'a> {
 
 // ===== Resource and Scope Views =====
 
+/// Resource-only projection of native logs. Unlike a full logs view, this
+/// does not validate or index scope, log body or log attribute columns.
+/// The source records are never modified, even for transport inputs.
+pub struct OtapLogResources<'a> {
+    columns: Option<ResourceArrays<'a>>,
+    first_rows: BTreeMap<u16, usize>,
+    attrs: Option<Attribute16Arrays<'a>>,
+    attr_rows: BTreeMap<u16, Vec<usize>>,
+}
+
+impl<'a> TryFrom<&'a OtapArrowRecords> for OtapLogResources<'a> {
+    type Error = Error;
+
+    fn try_from(records: &'a OtapArrowRecords) -> Result<Self, Error> {
+        if !matches!(records, OtapArrowRecords::Logs(_)) {
+            return Err(Error::UnexpectedSignalType {
+                found: records.signal_type(),
+                expected: SignalType::Logs,
+            });
+        }
+        let root = records.get(ArrowPayloadType::Logs);
+        let columns = root.map(ResourceArrays::try_from).transpose()?;
+        let mut first_rows = BTreeMap::new();
+        if let (Some(batch), Some(ids)) = (root, columns.as_ref().and_then(|c| c.id)) {
+            let delta = is_column_encoded(RESOURCE_ID_COL_PATH, batch.schema_ref()) == Some(true);
+            // Decode while scanning. Keep only the first row per logical ID,
+            // even when a resource reappears after other resources.
+            let mut previous = None;
+            for (row, value) in ids.iter().enumerate() {
+                let Some(value) = value else { continue };
+                let id = if delta {
+                    previous.unwrap_or(0u16).checked_add(value).ok_or_else(|| {
+                        Error::UnexpectedRecordBatchState {
+                            reason: "resource.id delta overflow".into(),
+                        }
+                    })?
+                } else {
+                    value
+                };
+                if previous != Some(id) {
+                    let _ = first_rows.entry(id).or_insert(row);
+                    previous = Some(id);
+                }
+            }
+        }
+        let batch = records.get(ArrowPayloadType::ResourceAttrs);
+        let attrs = batch.map(Attribute16Arrays::try_from).transpose()?;
+        // Only the index needs logical parent IDs. Attribute keys and values
+        // still borrow the original rows; materialization never reorders them.
+        let attr_rows = match batch {
+            Some(batch) if !first_rows.is_empty() && batch.num_rows() != 0 => {
+                if is_column_encoded(crate::schema::consts::PARENT_ID, batch.schema_ref())
+                    == Some(true)
+                {
+                    let decoded = materialize_parent_id_for_attributes::<u16>(batch)?;
+                    build_attribute_index(&decoded)
+                } else {
+                    build_attribute_index(batch)
+                }
+            }
+            _ => BTreeMap::new(),
+        };
+        Ok(Self {
+            columns,
+            first_rows,
+            attrs,
+            attr_rows,
+        })
+    }
+}
+
+impl OtapLogResources<'_> {
+    /// Yield each referenced resource once, in the same ID order as `OtapLogsView`.
+    pub fn resources(&self) -> impl Iterator<Item = OtapResourceView<'_>> {
+        self.first_rows.iter().map(|(&id, &row)| OtapResourceView {
+            attrs: self.attrs.as_ref(),
+            matching_rows: self.attr_rows.get(&id).map_or(&[], Vec::as_slice),
+            columns: self.columns.as_ref(),
+            first_row_index: row,
+        })
+    }
+}
+
 /// View of a Resource in OTAP format
 pub struct OtapResourceView<'a> {
-    view: &'a OtapLogsView<'a>,
-    resource_id: u16,
+    attrs: Option<&'a Attribute16Arrays<'a>>,
+    matching_rows: &'a [usize],
+    columns: Option<&'a ResourceArrays<'a>>,
     first_row_index: usize,
 }
 
@@ -557,25 +648,16 @@ impl<'a> ResourceView for OtapResourceView<'a> {
 
     #[inline]
     fn attributes(&self) -> Self::AttributesIter<'_> {
-        let matching_rows = self
-            .view
-            .resource_attrs_map
-            .get(&self.resource_id)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-
         OtapAttributeIter {
-            attrs: self.view.resource_attrs.as_ref(),
-            matching_rows,
+            attrs: self.attrs,
+            matching_rows: self.matching_rows,
             current_idx: 0,
         }
     }
 
     #[inline]
     fn dropped_attributes_count(&self) -> u32 {
-        self.view
-            .resource_columns
-            .as_ref()
+        self.columns
             .and_then(|cols| cols.dropped_attributes_count.as_ref())
             .map(|col| {
                 if col.is_valid(self.first_row_index) {
@@ -1120,6 +1202,86 @@ mod tests {
         }
 
         assert_eq!(log_count, 3, "Expected 3 logs through view");
+    }
+
+    /// Scenario: A plain batch repeats resource IDs in noncontiguous rows.
+    /// Guarantees: Each ID appears once in ID order, using the first row's dropped count.
+    #[test]
+    fn resource_projection_handles_scattered_ids() {
+        use crate::proto::opentelemetry::logs::v1::{LogsData, ResourceLogs, ScopeLogs};
+        use crate::proto::opentelemetry::resource::v1::Resource;
+        let input = LogsData::new([1u32, 3].map(|dropped_attributes_count| {
+            ResourceLogs::new(
+                Resource {
+                    dropped_attributes_count,
+                    ..Default::default()
+                },
+                vec![ScopeLogs::new(
+                    crate::proto::opentelemetry::common::v1::InstrumentationScope::default(),
+                    vec![LogRecord::default()],
+                )],
+            )
+        }));
+        let mut records = crate::encode::encode_logs_otap_batch(&input).unwrap();
+        let scattered = arrow::compute::take_record_batch(
+            records.get(ArrowPayloadType::Logs).unwrap(),
+            &UInt32Array::from(vec![1, 0, 1]),
+        )
+        .unwrap();
+        records.set(ArrowPayloadType::Logs, scattered).unwrap();
+        let view = OtapLogResources::try_from(&records).unwrap();
+        assert_eq!(
+            view.resources()
+                .map(|r| r.dropped_attributes_count())
+                .collect::<Vec<_>>(),
+            [1, 3]
+        );
+    }
+
+    /// Scenario: A producer omits resource.id encoding metadata on a delta-encoded batch.
+    /// Guarantees: Null rows do not reset the accumulator and invalid deltas cannot alias a resource.
+    #[test]
+    fn resource_projection_decodes_unmarked_ids_and_rejects_overflow() {
+        let records = |values: Vec<Option<u16>>| {
+            let resource = StructArray::from(vec![(
+                Arc::new(Field::new(consts::ID, DataType::UInt16, true)),
+                Arc::new(UInt16Array::from(values)) as ArrayRef,
+            )]);
+            let root =
+                RecordBatch::try_from_iter([(consts::RESOURCE, Arc::new(resource) as ArrayRef)])
+                    .unwrap();
+            let root = crate::otap::testing::complete_batch(ArrowPayloadType::Logs, root);
+            let mut records = OtapArrowRecords::Logs(Logs::default());
+            records.set(ArrowPayloadType::Logs, root).unwrap();
+            records
+        };
+        let input = records(vec![Some(1), None, Some(1), Some(0)]);
+        let projected = OtapLogResources::try_from(&input).unwrap();
+        assert_eq!(projected.first_rows, BTreeMap::from([(1, 0), (2, 2)]));
+        let invalid = records(vec![Some(u16::MAX), Some(1)]);
+        assert!(matches!(
+            OtapLogResources::try_from(&invalid),
+            Err(Error::UnexpectedRecordBatchState { .. })
+        ));
+    }
+
+    /// Scenario: A batch contains no logs or belongs to another signal.
+    /// Guarantees: Missing log roots yield no resources; other signals are rejected.
+    #[test]
+    fn resource_projection_checks_signal_and_root() {
+        let logs = OtapArrowRecords::Logs(Logs::default());
+        assert_eq!(
+            OtapLogResources::try_from(&logs)
+                .unwrap()
+                .resources()
+                .count(),
+            0
+        );
+        let metrics = OtapArrowRecords::Metrics(Default::default());
+        assert!(matches!(
+            OtapLogResources::try_from(&metrics),
+            Err(Error::UnexpectedSignalType { .. })
+        ));
     }
 
     /// Scenario: Each of three resources has three scopes with one distinct log each.

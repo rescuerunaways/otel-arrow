@@ -120,6 +120,56 @@ fn create_test_logs_batch(count: usize) -> Result<OtapArrowRecords, ArrowError> 
     Ok(otap_records)
 }
 
+/// Compare preparing and reading the same resource attributes, without timing fixture generation.
+fn bench_log_resources(c: &mut Criterion) {
+    use otel_arrow_dfe_pdata::views::otap::OtapLogResources;
+    use otel_arrow_dfe_pdata_views::views::resource::ResourceView;
+    use std::hint::black_box;
+
+    fn read_resource(resource: &impl ResourceView) -> usize {
+        resource
+            .attributes()
+            .inspect(|a| {
+                let _ = black_box(a.key());
+            })
+            .count()
+    }
+
+    let mut group = c.benchmark_group("log_resources");
+    for size in [10, 1000] {
+        let plain = create_test_logs_batch(size).expect("build fixture");
+        let mut encoded = plain.clone();
+        encoded
+            .encode_transport_optimized()
+            .expect("encode fixture");
+        for (name, records) in [("plain", &plain), ("encoded", &encoded)] {
+            let full = || {
+                let decoded = DecodedOtapArrowRecords::try_from(records).expect("decode IDs");
+                let view = OtapLogsView::try_from(&decoded).expect("build logs view");
+                view.resources()
+                    .map(|logs| read_resource(&logs.resource().expect("fixture has resource")))
+                    .sum::<usize>()
+            };
+            let projected = || {
+                let view = OtapLogResources::try_from(records).expect("project resources");
+                view.resources()
+                    .map(|resource| read_resource(&resource))
+                    .sum::<usize>()
+            };
+            assert_eq!(full(), 2);
+            assert_eq!(projected(), full());
+            let _ = group.bench_function(BenchmarkId::new(format!("{name}/full"), size), |b| {
+                b.iter(full)
+            });
+            let _ = group
+                .bench_function(BenchmarkId::new(format!("{name}/projected"), size), |b| {
+                    b.iter(projected)
+                });
+        }
+    }
+    group.finish();
+}
+
 /// Benchmark entry point
 fn bench_otap_logs_view(c: &mut Criterion) {
     let mut group = c.benchmark_group("otap_logs_view");
@@ -331,7 +381,7 @@ mod bench_entry {
     criterion_group!(
         name = benches;
         config = Criterion::default();
-        targets = bench_otap_logs_view
+        targets = bench_otap_logs_view, bench_log_resources
     );
 }
 

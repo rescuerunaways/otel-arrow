@@ -96,7 +96,7 @@ struct ColumnEncoding<'a> {
 
 /// Returns `None` for an absent column. For an existing ID column, OTAP
 /// section 6.4 defaults to transport encoding unless explicitly marked plain.
-fn is_column_encoded(path: &str, schema: &Schema) -> Option<bool> {
+pub(crate) fn is_column_encoded(path: &str, schema: &Schema) -> Option<bool> {
     let field = if let Some(struct_col_name) = struct_column_name(path) {
         // get the ID field out of the struct column
         let struct_col = schema.field_with_name(struct_col_name).ok()?;
