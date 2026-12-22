@@ -26,6 +26,7 @@ use otel_arrow_dfe_pdata_views::views::common::AttributeView;
 use otel_arrow_dfe_pdata_views::views::logs::{
     LogRecordView, LogsDataView, ResourceLogsView, ScopeLogsView,
 };
+use otel_arrow_dfe_pdata_views::views::resource::ResourceView;
 use prost::Message;
 
 use arrow::array::Array;
@@ -126,6 +127,29 @@ fn bench_otap_logs_view(c: &mut Criterion) {
 
     for size in [10, 100, 1000].iter() {
         let input = create_test_logs_batch(*size).expect("Failed to create test logs batch");
+
+        // Contrast resource-only consumers with the full traversal below.
+        let mut encoded = input.clone();
+        encoded
+            .encode_transport_optimized()
+            .expect("encode fixture");
+        for (name, records) in [("resources_plain", &input), ("resources_encoded", &encoded)] {
+            let _ = group.bench_with_input(BenchmarkId::new(name, size), records, |b, records| {
+                b.iter(|| {
+                    let decoded = DecodedOtapArrowRecords::try_from(records).expect("decode IDs");
+                    let view = OtapLogsView::try_from(&decoded).expect("build logs view");
+                    let mut count = 0;
+                    for logs in view.resources() {
+                        let resource = logs.resource().expect("fixture has a resource");
+                        for attr in resource.attributes() {
+                            let _ = std::hint::black_box(attr.value());
+                            count += 1;
+                        }
+                    }
+                    assert_eq!(count, 2);
+                });
+            });
+        }
 
         let _ = group.bench_with_input(
             BenchmarkId::new("zero_copy_view", size),
