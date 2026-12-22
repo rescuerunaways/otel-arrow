@@ -26,6 +26,7 @@ use otel_arrow_dfe_pdata_views::views::common::AttributeView;
 use otel_arrow_dfe_pdata_views::views::logs::{
     LogRecordView, LogsDataView, ResourceLogsView, ScopeLogsView,
 };
+use otel_arrow_dfe_pdata_views::views::resource::ResourceView;
 use prost::Message;
 
 use arrow::array::Array;
@@ -43,7 +44,7 @@ use tikv_jemallocator::Jemalloc;
 static GLOBAL: Jemalloc = Jemalloc;
 
 // Helper to create a simple OTAP logs RecordBatch for testing
-fn create_test_logs_batch(count: usize) -> Result<OtapArrowRecords, ArrowError> {
+fn create_test_logs_batch(count: usize, resources: u16) -> Result<OtapArrowRecords, ArrowError> {
     let mut builder = LogsRecordBatchBuilder::new();
 
     for i in 0..count {
@@ -58,13 +59,13 @@ fn create_test_logs_batch(count: usize) -> Result<OtapArrowRecords, ArrowError> 
         // Append unique ID for attribute linking (1-based to avoid 0 which is sometimes treated as null/default)
         builder.append_id(Some((i + 1) as u16));
 
-        // Resource fields (repeated for simplicity in this test)
-        builder.resource.append_id(Some(1));
+        // One scope per resource, with contiguous logs for each resource.
+        let resource_id = 1 + (i * usize::from(resources) / count) as u16;
+        builder.resource.append_id(Some(resource_id));
         builder.resource.append_schema_url(None);
         builder.resource.append_dropped_attributes_count(0);
 
-        // Scope fields (repeated for simplicity in this test)
-        builder.scope.append_id(Some(10));
+        builder.scope.append_id(Some(resource_id));
         builder.scope.append_name(Some(b"test_scope"));
         builder.scope.append_version(Some(b"1.0"));
         builder.scope.append_dropped_attributes_count(0);
@@ -75,23 +76,24 @@ fn create_test_logs_batch(count: usize) -> Result<OtapArrowRecords, ArrowError> 
         .set(ArrowPayloadType::Logs, builder.finish()?)
         .map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?;
 
-    // Create Resource Attributes (Parent ID = 1)
     let mut res_attrs = StrKeysAttributesRecordBatchBuilder::<u16>::new();
-    res_attrs.append_parent_id(&1);
-    res_attrs.append_key("service.name");
-    res_attrs.any_values_builder.append_str(b"test_service");
-    res_attrs.append_parent_id(&1);
-    res_attrs.append_key("host.name");
-    res_attrs.any_values_builder.append_str(b"localhost");
+    let mut scope_attrs = StrKeysAttributesRecordBatchBuilder::<u16>::new();
+    for id in 1..=resources {
+        res_attrs.append_parent_id(&id);
+        res_attrs.append_key("service.name");
+        res_attrs.any_values_builder.append_str(b"test_service");
+        res_attrs.append_parent_id(&id);
+        res_attrs.append_key("host.name");
+        res_attrs
+            .any_values_builder
+            .append_str(format!("host-{id}").as_bytes());
+        scope_attrs.append_parent_id(&id);
+        scope_attrs.append_key("scope.attr");
+        scope_attrs.any_values_builder.append_str(b"scope_value");
+    }
     otap_records
         .set(ArrowPayloadType::ResourceAttrs, res_attrs.finish()?)
         .map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?;
-
-    // Create Scope Attributes (Parent ID = 10)
-    let mut scope_attrs = StrKeysAttributesRecordBatchBuilder::<u16>::new();
-    scope_attrs.append_parent_id(&10);
-    scope_attrs.append_key("scope.attr");
-    scope_attrs.any_values_builder.append_str(b"scope_value");
     otap_records
         .set(ArrowPayloadType::ScopeAttrs, scope_attrs.finish()?)
         .map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?;
@@ -124,34 +126,67 @@ fn create_test_logs_batch(count: usize) -> Result<OtapArrowRecords, ArrowError> 
 fn bench_otap_logs_view(c: &mut Criterion) {
     let mut group = c.benchmark_group("otap_logs_view");
 
-    for size in [10, 100, 1000].iter() {
-        let input = create_test_logs_batch(*size).expect("Failed to create test logs batch");
+    for (size, resources) in [(10, 1), (100, 1), (1000, 1), (1024, 32)] {
+        let input = create_test_logs_batch(size, resources).expect("create fixture");
 
-        let _ = group.bench_with_input(
-            BenchmarkId::new("zero_copy_view", size),
-            &input,
-            |b, input| {
-                b.iter(|| {
-                    let view =
-                        OtapLogsView::try_from(input).expect("Failed to create OtapLogsView");
-                    let mut count = 0;
-                    for resource in view.resources() {
-                        for scope in resource.scopes() {
-                            for log in scope.log_records() {
-                                // Access body
-                                let _ = std::hint::black_box(log.body());
-                                // Access attributes
-                                for attr in log.attributes() {
-                                    let _ = std::hint::black_box(attr.value());
-                                }
+        // Measure view construction and traversal, not transport preparation.
+        // Both layouts must have logical IDs before the view reads them.
+        let mut roundtrip = input.clone();
+        roundtrip
+            .encode_transport_optimized()
+            .expect("encode fixture");
+        roundtrip
+            .decode_transport_optimized_ids()
+            .expect("decode fixture");
+        for (resources_bench, full_bench, records) in [
+            ("resources_plain", "zero_copy_view", &input),
+            (
+                "resources_roundtrip",
+                "zero_copy_view_roundtrip",
+                &roundtrip,
+            ),
+        ] {
+            let _ = group.bench_with_input(
+                BenchmarkId::new(resources_bench, size),
+                records,
+                |b, records| {
+                    b.iter(|| {
+                        let view = OtapLogsView::try_from(records).expect("build logs view");
+                        let mut count = 0;
+                        for logs in view.resources() {
+                            let resource = logs.resource().expect("fixture has a resource");
+                            for attr in resource.attributes() {
+                                let _ = std::hint::black_box(attr.value());
                                 count += 1;
                             }
                         }
-                    }
-                    assert_eq!(count, *size);
-                })
-            },
-        );
+                        assert_eq!(count, 2 * usize::from(resources));
+                    });
+                },
+            );
+            let _ = group.bench_with_input(
+                BenchmarkId::new(full_bench, size),
+                records,
+                |b, records| {
+                    b.iter(|| {
+                        let view = OtapLogsView::try_from(records).expect("build logs view");
+                        let mut count = 0;
+                        for resource in view.resources() {
+                            for scope in resource.scopes() {
+                                for log in scope.log_records() {
+                                    let _ = std::hint::black_box(log.body());
+                                    for attr in log.attributes() {
+                                        let _ = std::hint::black_box(attr.value());
+                                        count += 1;
+                                    }
+                                }
+                            }
+                        }
+                        assert_eq!(count, 3 * size);
+                    });
+                },
+            );
+        }
 
         let _ = group.bench_with_input(
             BenchmarkId::new("otlp_bytes_processing", size),
@@ -180,7 +215,7 @@ fn bench_otap_logs_view(c: &mut Criterion) {
                             }
                         }
                     }
-                    assert_eq!(count, *size);
+                    assert_eq!(count, size);
                 })
             },
         );
