@@ -7,6 +7,7 @@
 //! to OTLP bytes or Prost messages, enabling true zero-copy iteration.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use arrow::array::{Array, RecordBatch, UInt16Array};
 
@@ -57,7 +58,7 @@ pub struct OtapLogsView<'a> {
     // Resource ID -> List of (Scope ID, RowGroup)
     scope_groups_map: BTreeMap<u16, Vec<(u16, RowGroup)>>,
 
-    // Pre-computed attribute matching indices.
+    // Attribute matching indices.
     //
     // Memory allocation: Stores IDs and row indices only, not actual data.
     // Example: 1000 logs with 4 log attributes each allocates ~50 KB for these
@@ -83,10 +84,21 @@ pub struct OtapLogsView<'a> {
     // Parent ID -> List of attribute row indices (for O(log n) attribute lookup)
     resource_attrs_map: BTreeMap<u16, Vec<usize>>,
     scope_attrs_map: BTreeMap<u16, Vec<usize>>,
-    log_attrs_map: BTreeMap<u16, Vec<usize>>,
+    // Validate arrays eagerly, but index log attributes only on first lookup.
+    log_attrs_batch: Option<&'a RecordBatch>,
+    log_attrs_map: OnceLock<BTreeMap<u16, Vec<usize>>>,
 }
 
 impl<'a> OtapLogsView<'a> {
+    #[inline]
+    fn log_index(&self) -> &BTreeMap<u16, Vec<usize>> {
+        self.log_attrs_map.get_or_init(|| {
+            self.log_attrs_batch
+                .map(build_attribute_index)
+                .unwrap_or_default()
+        })
+    }
+
     /// Create a new OTAP logs view from Arrow RecordBatches
     #[inline]
     pub(crate) fn new(
@@ -112,7 +124,7 @@ impl<'a> OtapLogsView<'a> {
             }
         }
 
-        // 4. Pre-compute attribute mappings
+        // 3. Pre-compute resource and scope attribute mappings.
         let resource_attrs_map = if let Some(batch) = resource_attrs {
             build_attribute_index(batch)
         } else {
@@ -120,12 +132,6 @@ impl<'a> OtapLogsView<'a> {
         };
 
         let scope_attrs_map = if let Some(batch) = scope_attrs {
-            build_attribute_index(batch)
-        } else {
-            BTreeMap::new()
-        };
-
-        let log_attrs_map = if let Some(batch) = log_attrs {
             build_attribute_index(batch)
         } else {
             BTreeMap::new()
@@ -144,7 +150,8 @@ impl<'a> OtapLogsView<'a> {
             scope_groups_map,
             resource_attrs_map,
             scope_attrs_map,
-            log_attrs_map,
+            log_attrs_batch: log_attrs,
+            log_attrs_map: OnceLock::new(),
         })
     }
 }
@@ -463,7 +470,7 @@ impl<'a> LogRecordView for OtapLogRecordView<'a> {
             .columns()
             .and_then(|columns| get_log_id(columns.id, self.row_idx));
         let matching_rows = log_id
-            .and_then(|id| self.view.log_attrs_map.get(&id))
+            .and_then(|id| self.view.log_index().get(&id))
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
 
@@ -995,6 +1002,51 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    /// Scenario: A reader inspects a resource and a log body before reading log attributes.
+    /// Guarantees: Only attribute lookup builds the index, preserving each log's keys on repeat reads.
+    #[test]
+    fn log_index_is_built_only_on_first_attribute_lookup() {
+        let logs = create_test_logs_batch();
+        let res = create_test_resource_attrs();
+        let attrs = create_test_log_attrs();
+        let view = OtapLogsView::new(Some(&logs), Some(&res), None, Some(&attrs)).unwrap();
+        let resource = view.resources().next().unwrap();
+        assert_eq!(resource.resource().unwrap().attributes().count(), 2);
+        let scope = resource.scopes().next().unwrap();
+        let mut records = scope.log_records();
+        let first = records.next().unwrap();
+        assert!(first.body().is_some());
+        assert!(view.log_attrs_map.get().is_none());
+
+        let second = records.next().unwrap();
+        let first_keys: &[&[u8]] = &[b"user.id", b"request.id"];
+        let second_keys: &[&[u8]] = &[b"error.code"];
+        for (log, expected) in [
+            (&first, first_keys),
+            (&second, second_keys),
+            (&first, first_keys),
+        ] {
+            let mut attrs = log.attributes();
+            assert!(view.log_attrs_map.get().is_some());
+            for key in expected {
+                assert_eq!(attrs.next().unwrap().key(), *key);
+            }
+            assert!(attrs.next().is_none());
+        }
+    }
+
+    /// Scenario: The log attribute batch lacks the required key column.
+    /// Guarantees: Construction rejects the schema even if the reader never requests attributes.
+    #[test]
+    fn invalid_log_attribute_schema_still_fails_at_construction() {
+        let logs = create_test_logs_batch();
+        let missing_key = create_test_log_attrs().project(&[0, 2, 3]).unwrap();
+        assert!(matches!(
+            OtapLogsView::new(Some(&logs), None, None, Some(&missing_key)),
+            Err(Error::ColumnNotFound { name }) if name == consts::ATTRIBUTE_KEY
+        ));
     }
 
     #[test]
