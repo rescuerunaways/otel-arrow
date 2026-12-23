@@ -96,6 +96,10 @@ harness = false
 name = "cbor_views"
 harness = false
 
+[[bench]]
+name = "metrics_view"
+harness = false
+
 [[test]]
 name = "test_count_items_allocation"
 harness = false
