@@ -100,7 +100,13 @@ impl<'a> OtapLogsView<'a> {
             .map(build_attribute_index)
             .unwrap_or_default();
         let scope_attrs_map = scope_attrs.map(build_attribute_index).unwrap_or_default();
-        let log_attrs_map = LogAttributeIndex::new(log_attrs);
+        // Only logs with an ID can look up attributes. This is a sizing
+        // hint, not an assumption that every such log has attributes.
+        let lookups = columns
+            .as_ref()
+            .and_then(|logs| logs.id)
+            .map_or(0, |ids| ids.len() - ids.null_count());
+        let log_attrs_map = LogAttributeIndex::new(log_attrs, lookups);
 
         Ok(Self {
             columns,
