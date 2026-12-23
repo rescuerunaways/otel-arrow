@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 #[allow(unused_imports)]
 use arrow::array::Array;
 
-use crate::arrays::{MaybeDictArrayAccessor, NullableArrayAccessor};
+use crate::arrays::NullableArrayAccessor;
 use crate::error::Error;
 use crate::otap::OtapArrowRecords;
 use crate::otlp::attributes::{Attribute16Arrays, Attribute32Arrays};
@@ -25,7 +25,8 @@ use crate::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use crate::schema::{SpanId, TraceId};
 use crate::views::otap::common::{
     Otap32AttributeIter, OtapAttributeIter, OtapAttributeView, RowGroup, RowGroupIter,
-    build_attribute_index, group_by_resource_id, group_by_scope_id,
+    build_attr32_index, build_attribute_index, build_u32_parent_index, group_by_resource_id,
+    group_by_scope_id,
 };
 use otel_arrow_dfe_pdata_views::views::common::{InstrumentationScopeView, Str};
 use otel_arrow_dfe_pdata_views::views::metrics::{
@@ -46,22 +47,6 @@ fn build_u16_parent_index(parent_id: &arrow::array::UInt16Array) -> BTreeMap<u16
         }
     }
     index
-}
-
-fn build_u32_parent_index(
-    parent_id: &MaybeDictArrayAccessor<'_, arrow::array::UInt32Array>,
-) -> BTreeMap<u32, Vec<usize>> {
-    let mut index: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    for i in 0..parent_id.len() {
-        if let Some(pid) = parent_id.value_at(i) {
-            index.entry(pid).or_default().push(i);
-        }
-    }
-    index
-}
-
-fn build_attr32_index(attrs: &Attribute32Arrays<'_>) -> BTreeMap<u32, Vec<usize>> {
-    build_u32_parent_index(&attrs.parent_id)
 }
 
 // ===== Main View =====

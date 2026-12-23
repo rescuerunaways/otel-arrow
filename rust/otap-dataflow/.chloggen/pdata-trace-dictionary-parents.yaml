@@ -1,0 +1,4 @@
+change_type: bug_fix
+component: pdata
+note: Preserve span event and link attributes in OTAP trace views when parent IDs use a dictionary with UInt16 keys.
+issues: [5239]
