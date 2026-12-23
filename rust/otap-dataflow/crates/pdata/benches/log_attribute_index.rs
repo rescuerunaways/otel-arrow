@@ -5,10 +5,11 @@
 
 use std::hint::black_box;
 
-use arrow::array::UInt32Array;
+use arrow::array::{BooleanArray, UInt32Array};
 use arrow::compute::take_record_batch;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use otel_arrow_dfe_pdata::DecodedOtapArrowRecords;
+use otel_arrow_dfe_pdata::otap::filter::{IdBitmapPool, filter_otap_batch};
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use otel_arrow_dfe_pdata::testing::fixtures::logs_with_varying_attributes_and_properties;
 use otel_arrow_dfe_pdata::testing::round_trip::encode_logs;
@@ -42,6 +43,20 @@ fn bench_log_attributes(c: &mut Criterion) {
         let payload = ArrowPayloadType::LogAttrs;
         let attrs = records.get(payload).expect("fixture has log attributes");
         assert_eq!(attrs.num_rows(), size * 2);
+
+        // Filter both logs and attributes. Unlike removing child rows alone,
+        // these gaps do not cause lookups. Keep setup outside the timed loop.
+        for stride in [5, 8, 9] {
+            let mask = BooleanArray::from_iter((0..size).map(|i| Some(i % stride == 0)));
+            let filtered = filter_otap_batch(&mask, &records, &mut IdBitmapPool::new())
+                .expect("filter encoded logs");
+            let decoded = DecodedOtapArrowRecords::try_from(&filtered).expect("decode OTAP IDs");
+            assert_eq!(read_attributes(&decoded), 2 * mask.true_count());
+            let id = BenchmarkId::new(format!("keep_every_{stride}"), size);
+            let _ = group.bench_with_input(id, &decoded, |b, input| {
+                b.iter(|| read_attributes(input));
+            });
+        }
 
         // Select rows after encoding so that dropping attributes keeps the
         // original parent IDs. Each pair of input rows belongs to one log.
