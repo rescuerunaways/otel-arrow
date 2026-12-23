@@ -96,6 +96,11 @@ harness = false
 name = "cbor_views"
 harness = false
 
+[[bench]]
+name = "log_attribute_index"
+harness = false
+required-features = ["testing"]
+
 [[test]]
 name = "test_count_items_allocation"
 harness = false
