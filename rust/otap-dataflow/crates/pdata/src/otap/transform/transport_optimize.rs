@@ -15,11 +15,11 @@ use std::{
 
 use arrow::{
     array::{
-        Array, ArrayRef, ArrowPrimitiveType, BooleanArray, DictionaryArray, PrimitiveArray,
+        Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, DictionaryArray, PrimitiveArray,
         PrimitiveBuilder, RecordBatch, RecordBatchOptions, UInt16Array,
     },
     buffer::{MutableBuffer, ScalarBuffer},
-    compute::{SortColumn, SortOptions, and, take_record_batch},
+    compute::{SortColumn, SortOptions, take_record_batch},
     datatypes::{ArrowNativeType, DataType, Schema, UInt8Type, UInt16Type, UInt32Type},
 };
 
@@ -33,7 +33,7 @@ use crate::{
     otap::transform::{
         create_next_element_equality_array, create_next_eq_array_for_array,
         materialize_parent_id_for_attributes, materialize_parent_id_for_exemplars,
-        materialize_parent_ids_by_columns, remove_delta_encoding,
+        materialize_parent_ids_by_columns, quasi_delta_mask, remove_delta_encoding,
         remove_delta_encoding_from_column, sort_to_indices,
         transport_optimize::attributes::transport_optimize_encode_attrs,
     },
@@ -1213,40 +1213,21 @@ where
             .clone());
     }
 
-    // here we're building up the next-element equality array for multiple columns by 'and'ing
-    // the equality array for each column together. This gives us an array that is true if all
-    // the values in each column are equal (index offset by 1). If some column doesn't exist, in
-    // this case assume this means null values which are equal
-
-    // we start off with an array full of `true`, indicating all rows are equal. This is the
-    // assumption to make if none of the equality columns are present on the record batch.
-    let mut eq_next: BooleanArray = std::iter::repeat_n(Some(true), parent_ids.len() - 1).collect();
-
-    for column_name in equality_column_names {
-        if let Some(column) = record_batch.column_by_name(column_name) {
-            let eq_next_column = create_next_element_equality_array(column)?;
-            eq_next =
-                and(&eq_next_column, &eq_next).expect("can 'and' arrays together of same length")
-        }
+    let eq_next = quasi_delta_mask(record_batch, equality_column_names.iter().copied())?;
+    if parent_ids.null_count() != 0 {
+        return Err(Error::NullParentId);
     }
-
     let mut encoded_parent_ids = PrimitiveBuilder::<T>::with_capacity(record_batch.num_rows());
-
-    // safety: there's a check at the beginning of this method that the batch is not empty
-    let first_parent_id = parent_ids
-        .value_at(0)
-        .expect("expect batch not to be empty");
-    encoded_parent_ids.append_value(first_parent_id);
-
-    for i in 1..record_batch.num_rows() {
-        let curr_parent_id = parent_ids.value(i);
-        let parent_id_or_delta = if eq_next.value(i - 1) {
-            let prev_parent_id = parent_ids.value_at_or_default(i - 1);
-            curr_parent_id - prev_parent_id
+    encoded_parent_ids.append_value(parent_ids.value(0));
+    for (i, pair) in parent_ids.values().windows(2).enumerate() {
+        let value = if eq_next.value(i) {
+            pair[1]
+                .sub_checked(pair[0])
+                .map_err(|source| Error::Batching { source })?
         } else {
-            curr_parent_id
+            pair[1]
         };
-        encoded_parent_ids.append_value(parent_id_or_delta);
+        encoded_parent_ids.append_value(value);
     }
 
     let encoded_parent_ids = Arc::new(encoded_parent_ids.finish());

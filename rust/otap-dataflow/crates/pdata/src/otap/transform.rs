@@ -13,7 +13,7 @@ use arrow::array::{
     StringBuilder, StructArray, UInt16Array, UInt32Array, make_array,
 };
 use arrow::buffer::{BooleanBuffer, Buffer, MutableBuffer, OffsetBuffer, ScalarBuffer};
-use arrow::compute::kernels::cmp::{eq, gt_eq, lt};
+use arrow::compute::kernels::cmp::{eq, gt_eq, lt, not_distinct};
 use arrow::compute::{SortColumn, and, cast, filter, max, not};
 use arrow::datatypes::{
     ArrowDictionaryKeyType, ArrowNativeType, DataType, Field, Schema, UInt8Type, UInt16Type,
@@ -504,11 +504,39 @@ where
     )
 }
 
-/// Materialize quasi-delta encoded record batch. Subsequent parent IDs are considered
-/// with values that are equal in all the columns will be considered to be delta encoded.
-/// If the column does not exist in the record batch, it is considered that all the column
-/// is all null, and in this case it treats subsequent nulls as equal for purposes of
-/// determining if the parent ID is delta encoded.
+/// Non-attribute quasi-deltas continue a run only when all present columns
+/// match. Missing columns act like all nulls. Compare logical values: two
+/// nulls match, a null differs from zero, and dictionary slots can alias.
+fn quasi_delta_mask<'a>(
+    batch: &RecordBatch,
+    columns: impl IntoIterator<Item = &'a str>,
+) -> Result<BooleanBuffer> {
+    let pairs = batch.num_rows() - 1; // Both callers skip empty batches.
+    let mut mask: Option<BooleanBuffer> = None;
+    for column in columns
+        .into_iter()
+        .filter_map(|name| batch.column_by_name(name))
+    {
+        if let DataType::Dictionary(key, _) = column.data_type()
+            && !matches!(**key, DataType::UInt8 | DataType::UInt16)
+        {
+            return Err(Error::UnsupportedDictionaryKeyType {
+                expect_oneof: vec![DataType::UInt8, DataType::UInt16],
+                actual: (**key).clone(),
+            });
+        }
+        let equal = not_distinct(&column.slice(0, pairs), &column.slice(1, pairs))
+            .map_err(|source| Error::Batching { source })?;
+        mask = Some(match mask {
+            Some(previous) => &previous & equal.values(),
+            None => equal.values().clone(),
+        });
+    }
+    Ok(mask.unwrap_or_else(|| BooleanBuffer::new_set(pairs)))
+}
+
+/// Decode quasi-delta parent IDs. The first row of a run holds an absolute
+/// parent ID and subsequent rows hold deltas from the previous ID.
 pub fn materialize_parent_ids_by_columns<'a, T>(
     record_batch: &RecordBatch,
     equality_column_names: impl IntoIterator<Item = &'a str>,
@@ -533,30 +561,7 @@ where
         return Ok(record_batch.clone());
     }
 
-    // here we're building up the next-element equality array for multiple columns by 'and'ing
-    // the equality array for each column together. This gives us an array that is true if all
-    // the values in each column are equal (index offset by 1). If some column doesn't exist, in
-    // this case assume this means null values which are equal
-    let mut eq_next: Option<BooleanArray> = None;
-    for column_name in equality_column_names {
-        if let Some(column) = record_batch.column_by_name(column_name) {
-            let eq_next_column = create_next_element_equality_array(column)?;
-            eq_next = Some(match eq_next {
-                Some(eq_next) => and(&eq_next_column, &eq_next)
-                    .expect("can 'and' arrays together of same length"),
-                None => eq_next_column,
-            })
-        }
-    }
-
-    let eq_next = match eq_next {
-        Some(eq_next) => eq_next,
-        // all the columns are null values, which means that the parent_id column will just
-        // be effectively delta encoded since empty columns are always treated as equal for
-        // purposes of checking equality to determine delta encoding sequence ends.
-        None => return remove_delta_encoding::<T::ArrayType>(record_batch, consts::PARENT_ID),
-    };
-
+    let eq_next = quasi_delta_mask(record_batch, equality_column_names)?;
     let encoded_parent_ids = T::get_parent_id_column(record_batch)?;
 
     // TODO: It would be more efficient here to figure out if the original type was a
@@ -4641,6 +4646,43 @@ mod test {
 
         let expected = UInt32Array::from_iter_values(test_data.iter().map(|d| d.3));
         assert_eq!(result_parent_ids, &expected);
+    }
+
+    /// Scenario: Equal integer values occupy distinct dictionary slots. The two
+    /// doubles that follow have arbitrary keys under nulls, and all values are zero.
+    /// Guarantees: The encoder and decoder reset only at the type change, even
+    /// when physical key equality gives the opposite answer at every boundary.
+    #[test]
+    fn exemplar_parent_ids_follow_values_not_dictionary_keys() {
+        let keys = UInt8Array::new(
+            vec![0, 1, 1, 255].into(),
+            Some(NullBuffer::from(vec![true, true, false, false])),
+        );
+        let ints =
+            DictionaryArray::<UInt8Type>::try_new(keys, Arc::new(Int64Array::from(vec![0, 0])))
+                .unwrap();
+        let doubles = Float64Array::from(vec![None, None, Some(0.), Some(0.)]);
+        let batch = |parents: [u32; 4]| {
+            RecordBatch::try_from_iter([
+                (
+                    consts::PARENT_ID,
+                    Arc::new(UInt32Array::from_iter_values(parents)) as ArrayRef,
+                ),
+                (consts::INT_VALUE, Arc::new(ints.clone()) as ArrayRef),
+                (consts::DOUBLE_VALUE, Arc::new(doubles.clone()) as ArrayRef),
+            ])
+            .unwrap()
+        };
+        let plain = batch([4, 6, 8, 12]);
+        let wire = batch([4, 2, 8, 4]);
+        let encoded = transport_optimize::transport_encode_parent_id_for_columns::<UInt32Type>(
+            &plain,
+            &[consts::INT_VALUE, consts::DOUBLE_VALUE],
+        )
+        .unwrap();
+        assert_eq!(encoded.as_ref(), wire.column(0).as_ref());
+        let decoded = materialize_parent_id_for_exemplars::<u32>(&wire).unwrap();
+        assert_eq!(decoded.column(0), plain.column(0));
     }
 
     #[test]
