@@ -166,3 +166,15 @@ fn missing_point_id_does_not_alias_zero() {
     assert!(records.remove(ArrowPayloadType::NumberDpAttrs).is_some());
     assert_eq!(read_points(&records), [(-1, vec![]), (0, vec![])]);
 }
+
+/// Scenario: The point batch has no ID column, but a separate attribute batch still exists.
+/// Guarantees: The point remains readable and cannot acquire attributes of parent zero.
+#[test]
+fn missing_point_id_column_yields_no_attributes() {
+    let mut records = fixture::records(&[Some(0)], Layout::Grouped, false);
+    let points = ArrowPayloadType::NumberDataPoints;
+    let mut numbers = records.get(points).expect("fixture points").clone();
+    let _ = numbers.remove_column(numbers.schema().index_of(consts::ID).unwrap());
+    records.set(points, numbers).unwrap();
+    assert_eq!(read_points(&records), [(0, vec![])]);
+}
