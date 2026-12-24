@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, BooleanArray, BooleanBufferBuilder,
-    DictionaryArray, MutableArrayData, PrimitiveArray, PrimitiveBuilder, RecordBatch, StringArray,
-    StringBuilder, StructArray, UInt16Array, UInt32Array, make_array,
+    DictionaryArray, MutableArrayData, PrimitiveArray, RecordBatch, StringArray, StringBuilder,
+    StructArray, UInt16Array, UInt32Array, make_array,
 };
 use arrow::buffer::{BooleanBuffer, Buffer, MutableBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::kernels::cmp::{eq, gt_eq, lt, not_distinct};
@@ -27,7 +27,8 @@ use sha2::{Digest, Sha256};
 
 use crate::OtapArrowRecords;
 use crate::arrays::{
-    ByteArrayAccessor, NullableArrayAccessor, StringArrayAccessor, get_required_array, get_u8_array,
+    ByteArrayAccessor, MaybeDictArrayAccessor, NullableArrayAccessor, StringArrayAccessor,
+    get_required_array, get_u8_array,
 };
 use crate::error::{Error, Result};
 use crate::otap::filter::IdBitmap;
@@ -39,7 +40,7 @@ use crate::otlp::attributes::{AttributeValueType, parent_id::ParentId};
 use crate::otlp::common::AnyValueArrays;
 use crate::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use crate::schema::consts::{self, metadata};
-use crate::schema::{get_field_metadata, update_field_metadata};
+use crate::schema::{FieldExt, get_field_metadata, update_field_metadata};
 
 pub mod concatenate;
 pub mod reindex;
@@ -497,11 +498,7 @@ where
     ));
 
     // create new record batch but with parent column replaced
-    replace_materialized_parent_id_column(
-        record_batch,
-        materialized_parent_ids,
-        metadata::encodings::PLAIN,
-    )
+    replace_attribute_parent_ids(record_batch, materialized_parent_ids)
 }
 
 /// Non-attribute quasi-deltas continue a run only when all present columns
@@ -543,7 +540,6 @@ pub fn materialize_parent_ids_by_columns<'a, T>(
 ) -> Result<RecordBatch>
 where
     T: ParentId,
-    <<T as ParentId>::ArrayType as ArrowPrimitiveType>::Native: AddAssign,
 {
     // if the record batch is empty, nothing to decode so return early
     if record_batch.num_rows() == 0 {
@@ -561,38 +557,40 @@ where
         return Ok(record_batch.clone());
     }
 
+    // A dictionary of deltas can expand to more distinct parents than fit
+    // in its key type, so store the absolute IDs in a primitive array.
+    let mut ids = parent_id_values::<T::ArrayType>(record_batch)?;
     let eq_next = quasi_delta_mask(record_batch, equality_column_names)?;
-    let encoded_parent_ids = T::get_parent_id_column(record_batch)?;
-
-    // TODO: It would be more efficient here to figure out if the original type was a
-    // dictionary and map the keys. Instead, we build up this primitive array and cast
-    // back to the original type in `replace_materialized_parent_id_column`
-    let mut materialized_parent_ids =
-        PrimitiveBuilder::<T::ArrayType>::with_capacity(record_batch.num_rows());
-
-    // safety: there's a check at the beginning of this method that the batch is not empty
-    let mut curr_parent_id = encoded_parent_ids
-        .value_at(0)
-        .expect("expect batch not to be empty");
-    materialized_parent_ids.append_value(curr_parent_id);
-
-    for i in 1..record_batch.num_rows() {
-        let delta_or_parent_id = encoded_parent_ids.value(i);
-        if eq_next.value(i - 1) {
-            curr_parent_id += delta_or_parent_id;
-        } else {
-            curr_parent_id = delta_or_parent_id;
+    let mut parent = ids[0];
+    for (i, id) in ids[1..].iter_mut().enumerate() {
+        if eq_next.value(i) {
+            *id = parent
+                .add_checked(*id)
+                .map_err(|source| Error::Batching { source })?;
         }
-        materialized_parent_ids.append_value(curr_parent_id);
+        parent = *id;
     }
+    let parents = PrimitiveArray::<T::ArrayType>::new(ids.into(), None);
+    replace_materialized_parent_id_column(record_batch, Arc::new(parents))
+}
 
-    let materialized_parent_ids = Arc::new(materialized_parent_ids.finish());
-
-    replace_materialized_parent_id_column(
-        record_batch,
-        materialized_parent_ids,
-        metadata::encodings::PLAIN,
-    )
+/// Resolve required parent IDs into the output buffer. Dictionary keys and
+/// dictionary values may be null independently; neither is a valid parent.
+fn parent_id_values<T: ArrowPrimitiveType>(batch: &RecordBatch) -> Result<Vec<T::Native>> {
+    let parents =
+        MaybeDictArrayAccessor::<PrimitiveArray<T>>::try_new_for_column(batch, consts::PARENT_ID)?;
+    match parents {
+        MaybeDictArrayAccessor::Native(array) => {
+            if array.null_count() != 0 {
+                return Err(Error::NullParentId);
+            }
+            Ok(array.values().to_vec())
+        }
+        _ => parents
+            .iter()
+            .map(|id| id.ok_or(Error::NullParentId))
+            .collect(),
+    }
 }
 
 /// Decodes the quasi-delta encoded Parent IDs field for a record batch of exemplars.
@@ -615,21 +613,14 @@ where
 pub fn materialize_parent_id_for_exemplars<T>(record_batch: &RecordBatch) -> Result<RecordBatch>
 where
     T: ParentId,
-    <<T as ParentId>::ArrayType as ArrowPrimitiveType>::Native: AddAssign,
 {
     materialize_parent_ids_by_columns::<T>(record_batch, [consts::INT_VALUE, consts::DOUBLE_VALUE])
 }
 
-/// Returns a new record batch with the parent_id column replaced by `materialized_parent_ids`.
-/// When the incoming column was dictionary encoded, the decoded IDs are re-encoded as a dictionary
-/// whose key is sized to their cardinality, falling back to a primitive column when they
-/// would overflow a u16 key. The parent_id field's encoding metadata is set to `encoding`. The
-/// record batch must contain a parent_id column and `materialized_parent_ids` must have the same
-/// row count.
-fn replace_materialized_parent_id_column(
+/// Preserve dictionary encoding for attributes when the decoded IDs fit.
+fn replace_attribute_parent_ids(
     record_batch: &RecordBatch,
     materialized_parent_ids: ArrayRef,
-    encoding: &'static str,
 ) -> Result<RecordBatch> {
     let schema = record_batch.schema();
     let parent_id_idx = schema
@@ -664,43 +655,30 @@ fn replace_materialized_parent_id_column(
     } else {
         materialized_parent_ids
     };
-    let decoded_parent_id_type = parent_id_column.data_type().clone();
+    replace_materialized_parent_id_column(record_batch, parent_id_column)
+}
 
-    let columns = record_batch
-        .columns()
-        .iter()
-        .enumerate()
-        .map(|(i, col)| {
-            if i == parent_id_idx {
-                parent_id_column.clone()
-            } else {
-                col.clone()
-            }
-        })
-        .collect::<Vec<ArrayRef>>();
-
-    // Rebuild the parent_id field with the decoded type and refreshed encoding metadata,
-    // preserving the field name, nullability and any other metadata.
-    let mut field_metadata = old_field.metadata().clone();
-    let _ = field_metadata.insert(metadata::COLUMN_ENCODING.to_string(), encoding.to_string());
-    let new_parent_id_field = Field::new(
-        old_field.name().clone(),
-        decoded_parent_id_type,
-        old_field.is_nullable(),
-    )
-    .with_metadata(field_metadata);
-
-    let mut fields = schema
-        .fields()
-        .iter()
-        .map(|f| f.as_ref().clone())
-        .collect::<Vec<_>>();
-    fields[parent_id_idx] = new_parent_id_field;
+/// Replace the parent IDs and keep unrelated schema and field metadata intact.
+fn replace_materialized_parent_id_column(
+    batch: &RecordBatch,
+    parents: ArrayRef,
+) -> Result<RecordBatch> {
+    let schema = batch.schema_ref();
+    let index = schema
+        .index_of(consts::PARENT_ID)
+        .expect("parent_id already validated");
+    let mut fields = schema.fields.to_vec();
+    fields[index] = Arc::new(
+        schema
+            .field(index)
+            .clone()
+            .with_data_type(parents.data_type().clone())
+            .with_plain_encoding(),
+    );
+    let mut columns = batch.columns().to_vec();
+    columns[index] = parents;
     let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
-
-    RecordBatch::try_new(Arc::new(schema), columns).map_err(|e| Error::UnexpectedRecordBatchState {
-        reason: format!("could not replace parent id {e}"),
-    })
+    RecordBatch::try_new(Arc::new(schema), columns).map_err(|source| Error::Batching { source })
 }
 
 // Creates a boolean array where an element having value true means that the
@@ -4784,6 +4762,103 @@ mod test {
             decoded,
             UInt16Array::from(vec![Some(0), Some(1), None, Some(2)])
         );
+    }
+
+    /// Scenario: Exemplar IDs are plain but dictionary parents may still be quasi-deltas.
+    /// Guarantees: Each payload can be forwarded and decoded without using a stale dictionary schema.
+    #[test]
+    fn exemplar_dictionary_parents_survive_forwarding() {
+        use transport_optimize::{
+            apply_transport_optimized_encodings, remove_transport_optimized_encodings,
+        };
+        let deltas = UInt32Array::from(vec![1, 2, 1]);
+        let absolute = UInt32Array::from(vec![1, 3, 4]);
+        let dict = DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::UInt32));
+        for (encoding, parents) in [
+            (metadata::encodings::PLAIN, &absolute),
+            (metadata::encodings::QUASI_DELTA, &deltas),
+        ] {
+            let input = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new(consts::ID, DataType::UInt32, false).with_plain_encoding(),
+                    Field::new(consts::PARENT_ID, dict.clone(), false).with_encoding(encoding),
+                    Field::new(consts::INT_VALUE, DataType::Int64, true),
+                ])),
+                vec![
+                    Arc::new(UInt32Array::from(vec![0, 1, 2])),
+                    cast(parents, &dict).unwrap(),
+                    Arc::new(Int64Array::from(vec![7, 7, 7])),
+                ],
+            )
+            .unwrap();
+            for payload in [
+                ArrowPayloadType::NumberDpExemplars,
+                ArrowPayloadType::HistogramDpExemplars,
+                ArrowPayloadType::ExpHistogramDpExemplars,
+            ] {
+                let (wire, _) = apply_transport_optimized_encodings(&payload, &input).unwrap();
+                assert_eq!(get_u32_array(&wire, consts::PARENT_ID).unwrap(), &deltas);
+                let decoded = remove_transport_optimized_encodings(payload, &wire).unwrap();
+                assert_eq!(
+                    get_u32_array(&decoded, consts::PARENT_ID).unwrap(),
+                    &absolute
+                );
+                assert_eq!(
+                    remove_transport_optimized_encodings(payload, &decoded).unwrap(),
+                    decoded
+                );
+            }
+        }
+    }
+
+    /// Scenario: All values are missing and a sliced dictionary contains one repeated delta.
+    /// Guarantees: A single run can produce more unique parents than fit in the wire keys.
+    #[test]
+    fn exemplar_dictionary_deltas_can_outgrow_the_key_width() {
+        let ids = UInt8DictionaryArray::new(
+            UInt8Array::from(vec![0; 301]),
+            Arc::new(UInt32Array::from(vec![1])),
+        );
+        let batch = RecordBatch::try_from_iter([(consts::PARENT_ID, Arc::new(ids) as ArrayRef)])
+            .unwrap()
+            .slice(1, 300);
+        let decoded = materialize_parent_id_for_exemplars::<u32>(&batch).unwrap();
+        assert_eq!(
+            get_u32_array(&decoded, consts::PARENT_ID).unwrap(),
+            &UInt32Array::from_iter_values(1..=300)
+        );
+    }
+
+    /// Scenario: A required parent, a dictionary key or its referenced value is null.
+    /// Guarantees: No missing ID is consumed as an absolute ID or as a zero delta.
+    #[test]
+    fn exemplar_decoding_rejects_null_parents() {
+        let values = Arc::new(UInt32Array::from(vec![Some(1), None]));
+        let null_value = UInt8DictionaryArray::new(UInt8Array::from(vec![0, 1]), values.clone());
+        let null_key =
+            UInt8DictionaryArray::new(UInt8Array::from(vec![None, Some(0)]), values.clone());
+        for ids in [values as ArrayRef, Arc::new(null_value), Arc::new(null_key)] {
+            let batch = RecordBatch::try_from_iter([(consts::PARENT_ID, ids)]).unwrap();
+            assert!(matches!(
+                materialize_parent_id_for_exemplars::<u32>(&batch),
+                Err(Error::NullParentId)
+            ));
+        }
+    }
+
+    /// Scenario: An exemplar run reaches u32::MAX and then adds one more delta.
+    /// Guarantees: Invalid parents return an error in both checked and unchecked builds.
+    #[test]
+    fn exemplar_decoding_rejects_overflow() {
+        let ids = UInt32Array::from(vec![u32::MAX, 1]);
+        let dict = DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::UInt32));
+        for parents in [cast(&ids, &dict).unwrap(), Arc::new(ids)] {
+            let batch = RecordBatch::try_from_iter([(consts::PARENT_ID, parents)]).unwrap();
+            assert!(matches!(
+                materialize_parent_id_for_exemplars::<u32>(&batch),
+                Err(Error::Batching { .. })
+            ));
+        }
     }
 
     #[test]
