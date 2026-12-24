@@ -38,6 +38,9 @@ use otel_arrow_dfe_pdata_views::views::metrics::{
 };
 use otel_arrow_dfe_pdata_views::views::resource::ResourceView;
 
+mod number_attrs;
+use number_attrs::{NumberAttributeIndex, NumberAttributes};
+
 // ===== Index Helpers =====
 
 fn build_u16_parent_index(parent_id: &arrow::array::UInt16Array) -> BTreeMap<u16, Vec<usize>> {
@@ -83,7 +86,7 @@ pub struct OtapMetricsView<'a> {
     metric_attrs: Option<Attribute16Arrays<'a>>,
 
     number_dp_arrays: Option<NumberDpArrays<'a>>,
-    number_dp_attrs: Option<Attribute32Arrays<'a>>,
+    number_dp_attrs: Option<(Attribute32Arrays<'a>, NumberAttributeIndex)>,
     number_dp_exemplar_arrays: Option<ExemplarArrays<'a>>,
     number_dp_exemplar_attrs: Option<Attribute32Arrays<'a>>,
 
@@ -114,7 +117,6 @@ pub struct OtapMetricsView<'a> {
     summary_dp_index: BTreeMap<u16, Vec<usize>>,
 
     // Data-point attribute indexes: dp_id (u32) -> [attr_row_idx]
-    number_dp_attrs_index: BTreeMap<u32, Vec<usize>>,
     hist_dp_attrs_index: BTreeMap<u32, Vec<usize>>,
     exp_hist_dp_attrs_index: BTreeMap<u32, Vec<usize>>,
     summary_dp_attrs_index: BTreeMap<u32, Vec<usize>>,
@@ -252,10 +254,13 @@ impl<'a> TryFrom<&'a DecodedOtapArrowRecords<'_>> for OtapMetricsView<'a> {
             .unwrap_or_default();
 
         // Data point attribute indexes
-        let number_dp_attrs_index = number_dp_attrs
-            .as_ref()
-            .map(build_attr32_index)
-            .unwrap_or_default();
+        // Without point IDs no lookup can match. Still validate the attribute
+        // columns above, just as for the other data point types.
+        let number_dp_attrs = number_dp_attrs.and_then(|attrs| {
+            let ids = number_dp_arrays.as_ref()?.id?;
+            let index = NumberAttributeIndex::new(&attrs.parent_id, ids.len() - ids.null_count());
+            Some((attrs, index))
+        });
         let hist_dp_attrs_index = hist_dp_attrs
             .as_ref()
             .map(build_attr32_index)
@@ -333,7 +338,6 @@ impl<'a> TryFrom<&'a DecodedOtapArrowRecords<'_>> for OtapMetricsView<'a> {
             hist_dp_index,
             exp_hist_dp_index,
             summary_dp_index,
-            number_dp_attrs_index,
             hist_dp_attrs_index,
             exp_hist_dp_attrs_index,
             summary_dp_attrs_index,
@@ -1115,7 +1119,7 @@ impl<'a> NumberDataPointView for OtapNumberDataPointView<'a> {
     where
         Self: 'att;
     type AttributeIter<'att>
-        = Otap32AttributeIter<'att>
+        = NumberAttributes<'att>
     where
         Self: 'att;
     type Exemplar<'ex>
@@ -1168,20 +1172,15 @@ impl<'a> NumberDataPointView for OtapNumberDataPointView<'a> {
     fn attributes(
         &self,
     ) -> <OtapNumberDataPointView<'a> as NumberDataPointView>::AttributeIter<'_> {
+        let Some((attrs, index)) = &self.view.number_dp_attrs else {
+            return NumberAttributes(None);
+        };
         let dp_id = self
             .view
             .number_dp_arrays
             .as_ref()
             .and_then(|a| a.id.value_at(self.row_idx));
-        let matching_rows = dp_id
-            .and_then(|id| self.view.number_dp_attrs_index.get(&id))
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-        Otap32AttributeIter {
-            attrs: self.view.number_dp_attrs.as_ref(),
-            matching_rows,
-            current_idx: 0,
-        }
+        NumberAttributes(dp_id.map(|id| (attrs, index.rows(id))))
     }
 
     #[inline]
