@@ -481,15 +481,16 @@ impl ExemplarsRecordBatchBuilder {
                 dictionary_options: None,
                 ..Default::default()
             }),
+            // Each value is an OTLP oneof case: a zero is present, not missing.
             int_value: Int64ArrayBuilder::new(ArrayOptions {
                 optional: true,
                 dictionary_options: None,
-                ..Default::default()
+                default_values_optional: false,
             }),
             double_value: Float64ArrayBuilder::new(ArrayOptions {
                 optional: true,
                 dictionary_options: None,
-                ..Default::default()
+                default_values_optional: false,
             }),
             span_id: FixedSizeBinaryArrayBuilder::new_with_args(
                 ArrayOptions {

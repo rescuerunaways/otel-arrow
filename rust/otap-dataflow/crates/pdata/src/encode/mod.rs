@@ -3298,6 +3298,51 @@ mod test {
         assert!(neg_counts.is_empty(), "expected no negative bucket counts");
     }
 
+    /// Scenario: A real zero is the only non-null value in each exemplar value column.
+    /// Guarantees: Both OTLP oneof cases survive transport, including their ownership.
+    #[test]
+    fn exemplar_zero_values_retain_their_type() {
+        use crate::proto::opentelemetry::metrics::v1::{
+            Exemplar, Gauge, Metric, NumberDataPoint,
+            exemplar::Value::{AsDouble, AsInt},
+            metric, number_data_point,
+        };
+        use crate::testing::round_trip::{decode_metrics, to_otap_metrics};
+        let values = [AsInt(0), AsInt(0), AsDouble(0.), AsDouble(0.)];
+        let data_points = values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| NumberDataPoint {
+                time_unix_nano: 10 + i as u64,
+                value: Some(number_data_point::Value::AsInt(1)),
+                exemplars: vec![Exemplar {
+                    time_unix_nano: 1 + i as u64,
+                    value: Some(*value),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .collect();
+        let mut batch = to_otap_metrics(vec![Metric {
+            name: "zeros".into(),
+            data: Some(metric::Data::Gauge(Gauge { data_points })),
+            ..Default::default()
+        }]);
+        batch.encode_transport_optimized().unwrap();
+        let out = decode_metrics(batch);
+        let Some(metric::Data::Gauge(gauge)) =
+            &out.resource_metrics[0].scope_metrics[0].metrics[0].data
+        else {
+            panic!("expected gauge")
+        };
+        assert_eq!(gauge.data_points.len(), values.len());
+        for (i, point) in gauge.data_points.iter().enumerate() {
+            assert_eq!(point.exemplars.len(), 1);
+            assert_eq!(point.exemplars[0].time_unix_nano, 1 + i as u64);
+            assert_eq!(point.exemplars[0].value, Some(values[i]));
+        }
+    }
+
     /// Scenario: A metric exemplar has no timestamp set (time_unix_nano defaults to 0).
     /// Guarantees: Encoding does not fail with `MissingRequiredFields`, and the zero
     /// timestamp round-trips as a real (non-null) value. Regression test for
