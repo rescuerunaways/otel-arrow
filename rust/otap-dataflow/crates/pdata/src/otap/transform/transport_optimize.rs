@@ -15,11 +15,11 @@ use std::{
 
 use arrow::{
     array::{
-        Array, ArrayRef, ArrowPrimitiveType, BooleanArray, DictionaryArray, PrimitiveArray,
-        PrimitiveBuilder, RecordBatch, RecordBatchOptions, UInt16Array,
+        Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, DictionaryArray, PrimitiveArray,
+        RecordBatch, RecordBatchOptions, UInt16Array,
     },
     buffer::{MutableBuffer, ScalarBuffer},
-    compute::{SortColumn, SortOptions, and, take_record_batch},
+    compute::{SortColumn, SortOptions, take_record_batch},
     datatypes::{ArrowNativeType, DataType, Schema, UInt8Type, UInt16Type, UInt32Type},
 };
 
@@ -33,8 +33,8 @@ use crate::{
     otap::transform::{
         create_next_element_equality_array, create_next_eq_array_for_array,
         materialize_parent_id_for_attributes, materialize_parent_id_for_exemplars,
-        materialize_parent_ids_by_columns, remove_delta_encoding,
-        remove_delta_encoding_from_column, sort_to_indices,
+        materialize_parent_ids_by_columns, parent_id_values, quasi_delta_mask,
+        remove_delta_encoding, remove_delta_encoding_from_column, sort_to_indices,
         transport_optimize::attributes::transport_optimize_encode_attrs,
     },
     otlp::attributes::{AttributeValueType, parent_id::ParentId},
@@ -823,6 +823,18 @@ pub fn apply_transport_optimized_encodings(
                 remapped_parent_ids.push(ParentIdRemapping::new(column_encoding.path, remapping));
             }
 
+            // A dictionary of absolute IDs or deltas may have been expanded
+            // to primitive IDs during materialization or encoding.
+            if column_encoding.path == consts::PARENT_ID
+                && let Some((idx, field)) = schema.column_with_name(consts::PARENT_ID)
+                && field.data_type() != encoding_result.new_column.data_type()
+            {
+                fields[idx] = Arc::new(
+                    field
+                        .clone()
+                        .with_data_type(encoding_result.new_column.data_type().clone()),
+                );
+            }
             replace_column(
                 column_encoding.path,
                 Some(column_encoding.encoding),
@@ -838,13 +850,11 @@ pub fn apply_transport_optimized_encodings(
         }
     }
 
-    // Safety: we should have a valid schema with matching columns where all columns are the
-    // same length, so it should be safe to call expect here
     let record_batch = RecordBatch::try_new(
         Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
         columns,
     )
-    .expect("error constructing transport encoded record batch");
+    .map_err(|source| Error::Batching { source })?;
 
     Ok((record_batch, Some(remapped_parent_ids)))
 }
@@ -1179,78 +1189,28 @@ where
     T: ArrowPrimitiveType,
     T::Native: ParentId + Sub<Output = T::Native>,
 {
-    // downcast parent ID into an array of the primitive type
-    let parent_ids = T::Native::get_parent_id_column(record_batch)?
-        .as_any()
-        .downcast_ref::<PrimitiveArray<T>>()
-        // safety: this should be OK because we're basically recasting the primitive array to the
-        // same type, where it contains T::Native instead of <T as ParentId>::ArrayType::Native
-        // this cast avoids some messy type constraints on the method signature
-        .expect("unable to downcast to own type");
-
-    // if the record batch is empty, nothing to decode so return early
-    if record_batch.num_rows() == 0 {
-        // safety: we've already called `T::get_parent_id_column`, which checks that the column
-        // so it should be safe to call expect here
-        return Ok(record_batch
-            .column_by_name(consts::PARENT_ID)
-            .expect("error accessing parent ID column")
-            .clone());
-    }
-
-    // check that the column hasn't already been encoded. If so, we want to avoid re-encoding
-    let column_encoding = get_field_metadata(
+    let encoding = get_field_metadata(
         record_batch.schema_ref(),
         consts::PARENT_ID,
         consts::metadata::COLUMN_ENCODING,
     );
-    if let Some(consts::metadata::encodings::QUASI_DELTA) = column_encoding {
-        // safety: we've already called `T::get_parent_id_column`, which checks that the column
-        // so it should be safe to call expect here
-        return Ok(record_batch
-            .column_by_name(consts::PARENT_ID)
-            .expect("error accessing parent ID column")
-            .clone());
+    if record_batch.num_rows() == 0 || encoding == Some(consts::metadata::encodings::QUASI_DELTA) {
+        return Ok(get_required_array(record_batch, consts::PARENT_ID)?.clone());
     }
 
-    // here we're building up the next-element equality array for multiple columns by 'and'ing
-    // the equality array for each column together. This gives us an array that is true if all
-    // the values in each column are equal (index offset by 1). If some column doesn't exist, in
-    // this case assume this means null values which are equal
-
-    // we start off with an array full of `true`, indicating all rows are equal. This is the
-    // assumption to make if none of the equality columns are present on the record batch.
-    let mut eq_next: BooleanArray = std::iter::repeat_n(Some(true), parent_ids.len() - 1).collect();
-
-    for column_name in equality_column_names {
-        if let Some(column) = record_batch.column_by_name(column_name) {
-            let eq_next_column = create_next_element_equality_array(column)?;
-            eq_next =
-                and(&eq_next_column, &eq_next).expect("can 'and' arrays together of same length")
+    let mut ids = parent_id_values::<T>(record_batch)?;
+    let eq_next = quasi_delta_mask(record_batch, equality_column_names.iter().copied())?;
+    let mut previous = ids[0];
+    for (i, id) in ids[1..].iter_mut().enumerate() {
+        let current = *id;
+        if eq_next.value(i) {
+            *id = current
+                .sub_checked(previous)
+                .map_err(|source| Error::Batching { source })?;
         }
+        previous = current;
     }
-
-    let mut encoded_parent_ids = PrimitiveBuilder::<T>::with_capacity(record_batch.num_rows());
-
-    // safety: there's a check at the beginning of this method that the batch is not empty
-    let first_parent_id = parent_ids
-        .value_at(0)
-        .expect("expect batch not to be empty");
-    encoded_parent_ids.append_value(first_parent_id);
-
-    for i in 1..record_batch.num_rows() {
-        let curr_parent_id = parent_ids.value(i);
-        let parent_id_or_delta = if eq_next.value(i - 1) {
-            let prev_parent_id = parent_ids.value_at_or_default(i - 1);
-            curr_parent_id - prev_parent_id
-        } else {
-            curr_parent_id
-        };
-        encoded_parent_ids.append_value(parent_id_or_delta);
-    }
-
-    let encoded_parent_ids = Arc::new(encoded_parent_ids.finish());
-    Ok(encoded_parent_ids)
+    Ok(Arc::new(PrimitiveArray::<T>::new(ids.into(), None)))
 }
 
 #[cfg(test)]

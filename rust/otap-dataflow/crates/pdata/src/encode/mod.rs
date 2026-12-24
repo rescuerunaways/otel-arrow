@@ -3298,6 +3298,78 @@ mod test {
         assert!(neg_counts.is_empty(), "expected no negative bucket counts");
     }
 
+    /// Scenario: An encoded gauge has integer and double zeros and dictionary exemplar parents.
+    /// Guarantees: Both key widths retain type and ownership in a native view with or without encoding metadata.
+    #[test]
+    fn native_metrics_view_preserves_dictionary_exemplar_parents() {
+        use crate::proto::opentelemetry::metrics::v1::{
+            Exemplar, Gauge, Metric, NumberDataPoint,
+            exemplar::Value::{AsDouble, AsInt},
+            metric, number_data_point,
+        };
+        use crate::testing::round_trip::{decode_metrics, to_otap_metrics};
+        use crate::views::otap::OtapMetricsView;
+        use ArrowPayloadType::NumberDpExemplars;
+        let values = [AsInt(0), AsInt(0), AsDouble(0.), AsDouble(0.)];
+        let data_points = values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| NumberDataPoint {
+                time_unix_nano: 10 + i as u64,
+                value: Some(number_data_point::Value::AsInt(1)),
+                exemplars: vec![Exemplar {
+                    time_unix_nano: 1 + i as u64,
+                    value: Some(*value),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .collect();
+        let mut batch = to_otap_metrics(vec![Metric {
+            name: "zeros".into(),
+            data: Some(metric::Data::Gauge(Gauge { data_points })),
+            ..Default::default()
+        }]);
+        batch.encode_transport_optimized().unwrap();
+        // Use an independent wire oracle: at the int-to-double transition
+        // the parent is absolute (2), not another delta (1).
+        let exemplars = batch.get(NumberDpExemplars).unwrap();
+        let index = exemplars.schema_ref().index_of(consts::PARENT_ID).unwrap();
+        let wire = UInt32Array::from(vec![0, 1, 2, 1]);
+        assert_eq!(exemplars.column(index).as_ref(), &wire as &dyn Array);
+        for key in [DataType::UInt8, DataType::UInt16] {
+            let dict = DataType::Dictionary(Box::new(key), Box::new(DataType::UInt32));
+            for encoding in [None, Some(consts::metadata::encodings::QUASI_DELTA)] {
+                let mut fields = exemplars.schema_ref().fields.to_vec();
+                let mut field = Field::new(consts::PARENT_ID, dict.clone(), false);
+                if let Some(encoding) = encoding {
+                    field = field.with_encoding(encoding);
+                }
+                fields[index] = Arc::new(field);
+                let mut columns = exemplars.columns().to_vec();
+                columns[index] = arrow::compute::cast(&wire, &dict).unwrap();
+                let input = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+                let mut records = batch.clone();
+                records.set(NumberDpExemplars, input).unwrap();
+                let decoded = DecodedOtapArrowRecords::try_from(&records).unwrap();
+                let view = OtapMetricsView::try_from(&decoded).unwrap();
+                let out = decode_metrics(encode_metrics_otap_batch(&view).unwrap());
+                let Some(metric::Data::Gauge(gauge)) =
+                    &out.resource_metrics[0].scope_metrics[0].metrics[0].data
+                else {
+                    panic!("expected gauge")
+                };
+                assert_eq!(gauge.data_points.len(), values.len());
+                for (i, point) in gauge.data_points.iter().enumerate() {
+                    assert_eq!(point.time_unix_nano, 10 + i as u64);
+                    assert_eq!(point.exemplars.len(), 1);
+                    assert_eq!(point.exemplars[0].time_unix_nano, 1 + i as u64);
+                    assert_eq!(point.exemplars[0].value, Some(values[i]));
+                }
+            }
+        }
+    }
+
     /// Scenario: A metric exemplar has no timestamp set (time_unix_nano defaults to 0).
     /// Guarantees: Encoding does not fail with `MissingRequiredFields`, and the zero
     /// timestamp round-trips as a real (non-null) value. Regression test for
